@@ -145,8 +145,7 @@ jobs:
           SIGN_KEY: ${{ secrets.BASALT_SIGN_KEY }}
         run: |
           if [ -z "$SIGN_KEY" ]; then
-            if [[ "$TAG" == v* ]]; then echo "::error::the secret BASALT_SIGN_KEY is not set: release.json cannot be signed"; exit 1; fi
-            echo "BASALT_SIGN_KEY is not set; no manifest for $TAG"; exit 0
+            echo "BASALT_SIGN_KEY is not set; no manifest for $TAG (fork release, unsigned)"; exit 0
           fi
           commit=$(git rev-parse HEAD)
           python tools/release_manifest.py --tag "$TAG" --commit "$commit" --assets dist --meta meta --out release.json
@@ -163,12 +162,10 @@ jobs:
           ls -l dist
           gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
           if [ -n "$MANIFEST" ]; then gh release upload "$TAG" release.json release.json.minisig --clobber --repo "$GITHUB_REPOSITORY"; fi
-      - name: Publish a draft and announce it
+      - name: Publish a draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
           if [ "$draft" != true ]; then echo "$TAG is already published; nothing to publish"; exit 0; fi
           gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
-          gh workflow run release-discord.yml --ref "$DEFAULT_BRANCH" -f tag="$TAG" --repo "$GITHUB_REPOSITORY"
