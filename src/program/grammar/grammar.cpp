@@ -271,6 +271,30 @@ int32_t Vocab::longest_match(std::string_view text, size_t& len) const {
     return best;
 }
 
+void Vocab::prefix_matches(std::string_view text, std::vector<int32_t>& out) const {
+    out.clear();
+    if (nodes_.size() <= 2 || text.empty()) return;
+    uint32_t cur = 0;
+    for (size_t pos = 0; pos < text.size(); ++pos) {
+        const uint8_t target = (uint8_t) text[pos];
+        const uint32_t end = nodes_[cur].skip;
+        uint32_t child = 0;
+        for (uint32_t c = cur + 1; c < end; c = nodes_[c].skip) {
+            const uint8_t b = (uint8_t) (nodes_[c].depth_byte & 0xFFu);
+            if (b == target) {
+                child = c;
+                break;
+            }
+            if (b > target) break;
+        }
+        if (child == 0) break;
+        cur = child;
+        for (uint32_t k = nodes_[cur].tok_begin; k < nodes_[cur + 1].tok_begin; ++k) {
+            out.push_back((int32_t) trie_tokens_[k]);
+        }
+    }
+}
+
 // --------------------------------------------------------------------------------------------- state
 
 // Static upper bound on the byte length of any match of an unanchored ECMAScript regex.
@@ -453,6 +477,9 @@ GrammarState::GrammarState(std::shared_ptr<const Grammar> g, Triggers triggers)
         for (const std::string& p : triggers_.patterns) {
             set->re.emplace_back(p);
             set->src.push_back(p);
+            std::string lp = pattern_literal_prefix(p);
+            if (lp.empty()) set->all_have_prefix = false;
+            set->literal_prefix.push_back(std::move(lp));
             const size_t mb = pattern_max_match_bytes(p);
             set->max_bytes.push_back(mb);
             if (mb == 0) set->all_bounded = false;
@@ -605,7 +632,20 @@ bool GrammarState::fire(size_t from, bool by_token, int32_t token_id, std::strin
     active_ = true;
     tail_.clear();
     pieces_.clear();
-    if (arena_->set_only_empty(set_id_) && utf8_.n_remain == 0) reset();
+    if (!triggers_.once && arena_->set_only_empty(set_id_) && utf8_.n_remain == 0) reset();
+    return true;
+}
+
+bool GrammarState::start(std::string_view text) {
+    if (!g_ || active_) return false;
+    int32_t st = root_set();
+    Utf8 u;
+    if (!advance(st, u, text, -1)) return false;
+    set_id_ = st;
+    utf8_ = u;
+    active_ = true;
+    tail_.clear();
+    pieces_.clear();
     return true;
 }
 
@@ -617,7 +657,7 @@ bool GrammarState::accept(std::string_view bytes, int32_t token_id) {
         if (!advance(st, u, bytes, token_id)) return false;
         set_id_ = st;
         utf8_ = u;
-        if (triggers_.lazy() && arena_->set_only_empty(set_id_) && utf8_.n_remain == 0) reset();
+        if (triggers_.lazy() && !triggers_.once && arena_->set_only_empty(set_id_) && utf8_.n_remain == 0) reset();
         return true;
     }
     for (int32_t t : triggers_.tokens) {

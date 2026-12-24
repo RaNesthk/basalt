@@ -12,13 +12,13 @@
 // first leaves each group of FAN lists its K best (and again past FAN groups), so the context's depth adds levels and
 // never another kernel. The kept blocks' cells go out in ascending order.
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 
 #include <cub/block/block_scan.cuh>
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <cstdlib>
 
 namespace basalt::kernels {
 namespace {
@@ -263,10 +263,20 @@ __device__ void emit_cells(const uint64_t* sel, const Query& q, unsigned* bits, 
     for (int i = tid; i < words; i += PT) bits[i] = 0u;
     if (tid == 0) low = ~0ull;
     __syncthreads();
+    // Only a partial final block needs the K-th key. Reduce the 64-bit
+    // score and block-id keys lexicographically before touching low.
+    uint64_t local = ~uint64_t(0);
     for (int i = tid; i < q.K; i += PT) {
-        const int b = key_id(sel[i]);
+        const uint64_t key = sel[i];
+        const int b = key_id(key);
         atomicOr(&bits[b >> 5], 1u << (b & 31));
-        atomicMin(&low, (unsigned long long) sel[i]);
+        if (key < local) local = key;
+    }
+    if (q.last_cells != RB) {
+        const unsigned score = (unsigned) (local >> 32);
+        const unsigned best = __reduce_min_sync(~0u, score);
+        const unsigned id = __reduce_min_sync(~0u, score == best ? (unsigned) local : ~0u);
+        if ((tid & 31) == 0) atomicMin(&low, ((unsigned long long) best << 32) | id);
     }
     __syncthreads();
     const int last = key_id((uint64_t) low);
@@ -424,7 +434,7 @@ bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, 
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_block_topk_part: %s", cudaGetErrorString(e));
-        std::exit(1);
+        core::end_engine(1);
     }
     return true;
 }

@@ -278,6 +278,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the prompt failed"};
+    cells_valid_ = (int64_t) hist_.size();
     if (!r.more) release_prompt();
     return {};
 }
@@ -325,7 +326,8 @@ void Session::images_done() {
 }
 
 // The rows of a picture block (newline rows included) at positions pos..: chunks of the row pass with the rows as the embeddings.
-model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) {
+model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
+                                          const model::PrefillCallbacks&) {
     const core::OnDevice on(m_.device());
     if (pos < 0 || n_rows <= 0 || rows == nullptr || grid.nx <= 0 || grid.ny <= 0 || (int64_t) grid.nx * grid.ny != n_rows)
         return {model::Status::Error, "hy4flash: an image block needs its grid"};
@@ -351,6 +353,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         if (!ok) return {model::Status::Error, "hy4flash: " + err};
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the image rows failed"};
+    cells_valid_ = pos + n_rows;
     return {};
 }
 
