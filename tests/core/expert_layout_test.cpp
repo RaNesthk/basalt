@@ -11,7 +11,6 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
-#include "basalt/platform/compiler.hpp"
 
 #include <cstdio>
 #include <fstream>
@@ -108,6 +107,12 @@ void refusals() {
           "a v6 NVFP4 layout loads" + (err.empty() ? "" : ": " + err));
     check(!load(layout(6, (int64_t) nv.bytes - 16, "", 2, "40 40"), 2, 512, err),
           "an NVFP4 blob without its tail is refused");
+    // Each order has a different payload size and exactly one scale tail.
+    check(load(layout(6, 3584016, "", 2, "40 8"), 2, 512, err), "NVFP4 gate/up and Q8_0 down");
+    check(load(layout(6, 4403216, "", 2, "8 40"), 2, 512, err), "Q8_0 gate/up and NVFP4 down");
+    check(!load(layout(6, 3584000, "", 2, "40 8"), 2, 512, err), "missing NVFP4 gate/up tail");
+    check(!load(layout(6, 4403200, "", 2, "8 40"), 2, 512, err), "missing NVFP4 down tail");
+    check(!basalt::kernels::cpu::native_fmt(40, 8, 2560, 640, nv, err, 0.f, 8), "mixed NVFP4 gate and up are refused");
     check(!basalt::kernels::cpu::native_fmt(40, 7, 2560, 640, nv, err), "NVFP4 gate/up with a Q5_1 down is refused");
     check(!load(std::string(), 2, 512, err), "an empty layout is refused");
     check(!load(layout(5, blob, "").substr(0, layout(5, blob, "").rfind("1 12 7")), 2, 512, err),
@@ -144,12 +149,10 @@ void mixed() {
 void per_expert() {
     namespace c = basalt::kernels::cpu;
     std::string err;
-    if constexpr (basalt::platform::kArm64) {
-        c::NativeFmt f_exl3;
-        std::string exl3_err;
-        check(!c::native_fmt(c::kExl3TypeBase + 4, c::kExl3TypeBase + 4, 2560, 640, f_exl3, exl3_err),
-              "EXL3 mul1 native_fmt is refused on Arm64 builds");
-    }
+    c::NativeFmt f_exl3;
+    std::string exl3_err;
+    check(c::native_fmt(c::kExl3TypeBase + 4, c::kExl3TypeBase + 4, 2560, 640, f_exl3, exl3_err) && f_exl3.bytes > 0,
+          "valid EXL3 mul1 native_fmt is accepted" + (exl3_err.empty() ? "" : ": " + exl3_err));
     const int t40 = c::kStqPairTypeBase + (40 - 24) / 2;   // n = 40 (2.5 bpw)
     const int t32 = c::kStqPairTypeBase + (32 - 24) / 2;   // n = 32 (2.0 bpw)
     const int t24 = c::kStqPairTypeBase + (24 - 24) / 2;   // n = 24 (1.5 bpw)
@@ -188,7 +191,7 @@ void per_expert() {
     bad_max.replace(bad_max.find(needle), needle.size(), repl);
     check(!load(bad_max, 2, 3, err), "v8 layer max_blob mismatch is refused");
 
-    // Qwen4-35B-A3B geometry (2048 x 512) v8 per-expert PAIR1 layout + Exl3ExpertDesc parity across all 21 rates
+    // Qwen4-35B-A3B geometry (2048 x 512) v8 per-expert PAIR1 layout + Exl3ExpertDesc parity across all 25 rates
     err.clear();
     const int t38 = c::kStqPairTypeBase + (38 - 24) / 2;
     const int t42 = c::kStqPairTypeBase + (42 - 24) / 2;
@@ -214,8 +217,8 @@ void per_expert() {
     bool desc_ok = true;
     for (int gn = c::kStqPairMinN; gn <= c::kStqPairMaxN; gn += 2) {
         const int dn = (gn + 2 <= c::kStqPairMaxN) ? gn + 2 : gn;
-        const int gt = c::kStqPairTypeBase + (gn - 24) / 2;
-        const int dt = c::kStqPairTypeBase + (dn - 24) / 2;
+        const int gt = c::stq_pair_type_from_n(gn);
+        const int dt = c::stq_pair_type_from_n(dn);
         const auto lay = basalt::kernels::exl3_expert_layout(gt, dt, 2048, 512);
         const auto desc = basalt::kernels::exl3_expert_desc_pair1(gt, dt, 2048, 512);
         desc_ok = desc_ok && desc.gu_n == gn && desc.d_n == dn && desc.up_off == lay.up_off &&
@@ -223,7 +226,7 @@ void per_expert() {
                   desc.vec_off == lay.bytes - c::exl3_vec_bytes(2048, 512) && desc.gu_mult != 0 &&
                   desc.d_mult != 0;
     }
-    check(desc_ok, "exl3_expert_desc_pair1 matches exl3_expert_layout across all 21 PAIR1 rates (2048x512)");
+    check(desc_ok, "exl3_expert_desc_pair1 matches exl3_expert_layout across all 25 PAIR1 rates (2048x512)");
 }
 }  // namespace
 

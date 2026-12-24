@@ -27,6 +27,7 @@
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "basalt/adapter/apply.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
@@ -79,8 +80,12 @@ struct WindowRows {
     void *am_ws = nullptr, *q8 = nullptr;
     std::vector<float*> ekv;
     std::vector<void*> eq8;
-    // host, on the first card's: the split hand-off's staging and the drafter's feature rows on their way to it
-    float *h_handoff = nullptr, *h_coef = nullptr, *h_feat = nullptr, *h_dfeat = nullptr;
+    // host, on the first card's: the drafter's feature rows on their way to it
+    float *h_feat = nullptr, *h_dfeat = nullptr;
+    // The split hand-off's two slots, on the first card's: device memory where the head card reads it directly, else
+    // pinned. They alternate so a window's stage 1 still reads its rows while the next window's stage 0 writes its own.
+    float *hand_x[2] = {nullptr, nullptr}, *hand_coef[2] = {nullptr, nullptr};
+    int hand_next = 0;
     ~WindowRows() {
         core::OnDevice here(dev);
         for (void* p : dev_allocs) cudaFree(p);
@@ -126,6 +131,13 @@ public:
         allocs_.push_back(v);
         p = (P*) v;
         return true;
+    }
+
+    uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
+    bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
+    void set_adapter(uint64_t id) override {
+        adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase;
+        for (int c = 0; c < nc_; ++c) op_[(size_t) c]->set_adapter(adapter_);
     }
 
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxWindow); }
@@ -179,6 +191,10 @@ public:
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
     size_t cells_bytes(int64_t positions) const override;
+    bool copies_cells() const override { return m_.single_gpu() && m_.sessions() > 1; }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
+    void cells_restored(int64_t positions);
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
@@ -192,11 +208,13 @@ public:
     // session_prompt.cpp
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid&) override;
     void images_done() override;
-    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) override;
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
+                                     const model::PrefillCallbacks&) override;
     model::Result kv_back(int64_t positions) override;
     // session_state.cpp
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     uint64_t kv_room_wanted(int64_t) override;
     void kv_room_take() override;
     std::vector<CardKv> kv_by_card() const override;
@@ -258,7 +276,7 @@ private:
     // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.
     model::Result prompt_no_room(const std::string& err) { return prompt_failed(err, model::Status::Refused); }
     model::Result positions_failed(const std::string& err);
-    void open_prompt_path(int n_tokens);
+    bool open_prompt_path(int n_tokens);
     void settle_tier();
     void forget_tier_use();
     void release_short_prompt();
@@ -274,12 +292,14 @@ private:
     const float* wf(int layer, const char* suffix);
     void dump(const char* name, int layer, int64_t pos, const void* dev, size_t bytes);
     bool engram_at(int il) const;
-    // The Engram projection of layer `il` runs behind the previous layer's head (graphs only); not behind layer 0's,
-    // which starts right after the rows were asked for, and never across a split cut where layer il - 1 ran on card 0
-    // and its tail was already flushed before hand-off.
-    bool engram_ahead(int il) const { return fused_ && il > 1 && !(split_ && il == xcut_) && engram_at(il); }
+    // The Engram projection of layer `il` runs ahead of layer `il` on `eng_st_` (graphs only), never across a split
+    // cut where layer il - 1 ran on card 0 and its tail was already flushed before hand-off.
+    bool engram_ahead(int il) const { return fused_ && il > 0 && !(split_ && il == xcut_) && engram_at(il); }
+    bool need_x0() const { return engram_at(0) || (drafter_ && drafter_->feature_slot(0) >= 0) || !dump_dir_.empty(); }
+    bool engram_ready(size_t k) const;
     void engram_prev(int64_t pos, int32_t* prev) const;
     // session_step.cpp
+    void engram_issue_prev(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first, const int32_t* prev);
     void engram_issue(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first);
     void finish_read(ngram::PleReader::Ticket& t);
     bool engram_rows_of(size_t k, int T, std::string& err);
@@ -314,7 +334,7 @@ private:
     int graph_row(int T) const { return T - 1; }
     bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);
     bool run_tail(int il, int64_t pos, int T = 1) {
-        return run_graph(tail_g_[(size_t) graph_row(T) * g_.n_layers + il], [&]() { return enqueue_tail(il, pos, stream_, T); });
+        return run_graph(tail_g_[((adapter_ >= 0 ? kMaxWindow : 0) + (size_t) graph_row(T)) * g_.n_layers + il], [&]() { return enqueue_tail(il, pos, stream_, T); });
     }
     bool step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                             const std::function<bool()>& stop, std::string& err);
@@ -380,6 +400,7 @@ private:
     DsModel& m_;
     const Geometry& g_;
     std::vector<cudaGraphExec_t> head_g_, tail_g_;
+    int adapter_ = adapter::Bank::kBase;  ///< the conversation's (set_adapter)
     core::ExpertTier* lossy_ = nullptr;   ///< in a decode window with --route-tail-skip / --route-prior on: the tier
     static constexpr int kHistoryCap = 4096;
     struct DrawnPack {
@@ -409,8 +430,8 @@ private:
     bool peer_ = false;               // the cards can copy to each other's memory directly
     bool split_pipe_overlap_ = false; // another microbatch's stage 1 is concurrently active on card 1
     CardState cs_[2];
-    float* h_handoff_ = nullptr;      // the pinned staging of a hand-off with no link: the rows, and the FFN's pre-mix
-    float* h_coef_ = nullptr;
+    float* hand_x_ = nullptr;         // the hand-off slot of this leader's last window: the rows, and the FFN's pre-mix
+    float* hand_coef_ = nullptr;
     float* h_feat_ = nullptr;         // the feature rows a stage waits for, per slot and row
     std::unique_ptr<Prefill> prefill_;
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
@@ -424,6 +445,7 @@ private:
     std::string dump_dir_, err_;
     int64_t whole_from_ = 0;   ///< the first position to save at or go back to, after a read that left rows short (prefillp::whole_from)
     int64_t kv_valid_ = 0;     ///< upper bound on valid KV cells in VRAM (zeroed by kv_trim(0) so stale checkpoints cannot mount past it)
+    std::vector<std::pair<Session*, int64_t>> batch_cells_;
     static constexpr const char* kSkippedRows = "deepseek41: that position's rows were left short by a prompt read: state is saved or resumed only at a read's stop";
     float *x_ = nullptr, *x2_ = nullptr, *cur_ = nullptr, *normed_ = nullptr, *attn_out_ = nullptr, *moe_out_ = nullptr,
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},
@@ -455,7 +477,7 @@ private:
     void *am_ws_ = nullptr, *head_q8_ = nullptr;
     VheadLazyState head_vstate_{};
     bool batch_head_approx_ = false;
-    float* h_emb4_ = nullptr;   // a window's embeddings in the four streams, pinned
+    float* h_emb_ = nullptr;    // a window's embeddings (one stream; broadcast to four on device), pinned
     bool fused_ = false;
     void* q8_ = nullptr;
     // the drafter and the main model's side of its feature hand-off

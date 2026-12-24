@@ -1,7 +1,7 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
 #define BASALT_BENCH_HELP_RUN \
-    "  -t LIST            decode fixtures, any of conv,struct,prose,grammar (grammar is opt-in: runs struct.ids\n" \
-    "                     under a matching JSON-array schema and passes --grammar on unless overridden); they\n" \
+    "  -t LIST            decode fixtures, any of conv,struct,prose,grammar (grammar is opt-in: runs conv.ids\n" \
+    "                     with a multi-field JSON-object schema and --grammar on unless overridden); they\n" \
     "                     always run in that order, because draft state carries across requests: one fixture\n" \
     "                     alone does not match a full run\n" \
     "  -p LIST            prefill depths in tokens (16384,32768,65536,131072; 32k style also accepted)\n" \
@@ -36,9 +36,10 @@
     "                     PCIe link (maximum generation and width) and the pinned host-to-device copy speed, measured before the engine starts; decode_tps = tokens / decode time\n" \
     "                     summed over conv, struct and prose (token-weighted); the per-fixture decode speeds, acceptance and draft length and the engine\n" \
     "                     arguments are recorded too. Needs NVML for the GPU names, VRAM and enforced power limits. Only\n" \
-    "                     --model, --submitter, --community-dir, --fixtures, --logs and --print-command may be given with it:\n" \
+    "                     --model, --submitter, --notes, --community-dir, --fixtures, --logs and --print-command may be given with it:\n" \
     "                     any other option or engine flag would make rows incomparable and is refused\n" \
     "  --submitter NAME   the name shown in the table, written into the row (required with --community)\n" \
+    "  --notes TEXT       optional note written into the community row (up to 200 characters, no links, @ or markup)\n" \
     "  --community-dir DIR  the community folder the run file is written under, DIR/runs/MODEL/ID.json (default: docs/community\n" \
     "                     of the checkout this build came from); when it cannot be written the row is printed instead\n"
 #define BASALT_BENCH_HELP_HARDWARE \
@@ -46,6 +47,8 @@
     "                     host-to-device copy speed (the figures --community records), then exit; no model, no engine\n"
 #define BASALT_BENCH_HELP_ENGINE \
     "  --model FILE       a .basalt model file\n" \
+    "  --config FILE      read the model, GPUs and engine flags from a single-model serve config (needs Python).\n" \
+    "                     Command-line flags win. Cannot be used with --model, --community or --hardware\n" \
     "  --gpu A,B,..|all   the GPUs, as for the server and the engine (default: GPU 0 alone); --gpu-mode MODE and\n" \
     "                     --gpu-share A,B,.. as for the engine (two or more GPUs need a mode; --community takes all three). Every\n" \
     "                     other --flag is an engine flag, passed on as given (same names as `basalt`; the engine\n" \

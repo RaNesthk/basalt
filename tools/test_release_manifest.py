@@ -6,9 +6,37 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
+import package_release as package
 import release_manifest as rm
 
 SHA = "a" * 40
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_package_includes_bench_device_helper(tmp_path, windows):
+    suffix = ".exe" if windows else ""
+    (tmp_path / "bin").mkdir()
+    for name in set(package.EXECUTABLES) | {"basalt-device"}:
+        (tmp_path / "bin" / (name + suffix)).touch()
+    for rel in package.FILES + package.TOOLS:
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    for tree in package.TREES:
+        (tmp_path / tree).mkdir(parents=True, exist_ok=True)
+
+    executables = {rel for _, rel, exe in package.members(tmp_path, windows) if exe}
+    assert f"bin/basalt-bench{suffix}" in executables
+    assert f"bin/basalt-device{suffix}" in executables
+
+
+def test_container_image_ships_every_release_tree():
+    dockerfile = (Path(__file__).parents[1] / "Dockerfile").read_text(encoding="utf-8").replace("\\\n", "")
+    copied = {src for line in dockerfile.splitlines() if line.startswith("COPY --from=builder ") for src in line.split()[2:-1]}
+    readable = dockerfile.split("chmod -R a+rX,go-w ")[1].split("&&")[0].split()
+    trees = {tree.split("/")[0] for tree in package.TREES}
+    assert {f"/opt/basalt/{tree}" for tree in trees} <= copied
+    assert trees <= set(readable)
 
 
 def folder(tmp_path):

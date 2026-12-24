@@ -6,6 +6,7 @@
 #include "models/gemma4/experts.hpp"
 #include "models/gemma4/prompt.hpp"
 
+#include "basalt/models/gemma4/context_refusal.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/alloc_granule.hpp"
@@ -168,8 +169,9 @@ ExpertRoom Gemma4Model::expert_room() const {
 }
 
 // The homes a layer, h, leave the room of a prompt's staging of the other n_expert - h experts in two layers' buffers:
-// h one_each + 2 (n_expert - h) slot <= what the context leaves. The tier sizes its homes from the same room, so it holds
-// at least h a layer and the staging fits once its copies beside the homes give way (shrink).
+// h one_each + 2 (n_expert - h) slot <= what the context leaves. The tier solves the same sum from its own reading of the
+// free memory (Reserve::per_off), which can come out lower than the plan's (#2120), so the staging holds what its homes
+// leave off the card; it fits once the copies beside the homes give way (shrink).
 bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err) {
     const Geometry& g = pack_.geo;
     const ExpertRoom room = expert_room();
@@ -179,7 +181,6 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
     // an exact --expert-cache or the diagnostic's homes cap them as the tier does
     if (req.expert_cache > 0) h = std::min<int64_t>(h, req.expert_cache / g.n_layers);
     if (req.diag_tier_vram >= 0) h = std::min<int64_t>(h, req.diag_tier_vram);
-    stage_experts_ = (int) (g.n_expert - h);
     stage_slot_ = room.slot;
     core::ExpertTierSpec s;
     s.area = "basalt gemma4";
@@ -222,9 +223,12 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
     }
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     core::ExpertTier::Reserve res;
-    res.copies = res.homes = need + 2 * (uint64_t) stage_experts_ * room.slot;
-    res.beside_homes = need;
-    return tier_->open(res, tier_rows_, reads, err);
+    res.copies = need + 2 * (uint64_t) (g.n_expert - h) * room.slot;
+    res.homes = res.beside_homes = need;
+    res.per_off = 2 * (uint64_t) room.slot;
+    if (!tier_->open(res, tier_rows_, reads, err)) return false;
+    stage_experts_ = (int) (g.n_expert - tier_->main_card_homes());
+    return true;
 }
 
 Gemma4Model::~Gemma4Model() {
@@ -504,9 +508,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     kv_floor_ = req.kv_floor;
     floor_shape_ = kv_floor_shape(pack_, kv_, drafter_ != nullptr, want, (int) n_sess, gran);
     if (one_conv > free_b)
-        return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
-                                                            " MiB, " + std::to_string(free_b >> 20) +
-                                                            " MiB available; lower --max-context or use --kv fp8")};
+        return {model::Status::Error, core::refuse_settings(context_refusal(want, one_conv, card_spare_, free_b, kv_))};
     const uint64_t one_cells = floor_shape_.plan.conv(want);
     std::vector<model::KvFloorLaid> laid;
     if (const std::string e = model::plan_kv_floor(req.kv_floor, {{floor_shape_, free_b - one_conv, UINT64_MAX, 0, one_cells}}, laid); !e.empty())
@@ -715,8 +717,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.why = "gemma4: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";
     } else if (need > free_b) {
-        p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) + " MiB, " +
-                std::to_string(free_b >> 20) + " MiB available; lower --max-context or use --kv fp8";
+        p.why = context_refusal(want, need, c.reserve, free_b, kv);
     } else {
         // the start's KV floor (--kv-pool full|N), held before the tier: what it holds and its refusal, the start's own call
         std::vector<model::KvFloorLaid> laid;

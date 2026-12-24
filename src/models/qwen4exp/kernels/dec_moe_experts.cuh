@@ -6,6 +6,7 @@
 
 #include "dec_moe_rows.cuh"
 
+#include "basalt/kernels/doorbell.cuh"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 
 #include <cuda_runtime.h>
@@ -17,6 +18,11 @@ namespace {
 
 constexpr int kDmTileEnt = 12;            // entries of one group the down phase holds at a time (a group has at most one per token; more run as tiles)
 constexpr int kDmSpan = 64;               // down rows per work item
+
+__device__ __forceinline__ unsigned int dm_ld(const unsigned int* word) {
+    return cuda::atomic_ref<unsigned int, cuda::thread_scope_device>(*const_cast<unsigned int*>(word))
+        .load(cuda::memory_order_relaxed);
+}
 
 constexpr int kDmTileEnt8 = 8;   // entries of one expert an item of the tensor-core experts takes (dm_tile_experts)
 
@@ -65,10 +71,8 @@ __device__ __forceinline__ unsigned long long dm_now() {
 __device__ void dm_abort(const DmWatch& w, const DmShared* sm, uint32_t reason, uint32_t phase, int g, uint32_t have,
                          uint32_t want) {
     if (atomicCAS(w.abort, 0u, 1u) != 0u) return;
-    __threadfence_system();
-    *(volatile uint32_t*) w.done_m = 0xffffffffu;   // CUDA0's waits on this window pass
-    if (w.mdone_m != nullptr) *(volatile uint32_t*) w.mdone_m = 0xffffffffu;
-    __threadfence_system();
+    doorbell_store_release(w.done_m, UINT32_MAX);
+    if (w.mdone_m) doorbell_store_release(w.mdone_m, UINT32_MAX);
     if (w.diag_m == nullptr) return;
     uint32_t h0 = 0, h1 = 0;
     for (int i = 0; sm != nullptr && i < w.n; ++i) {
@@ -81,9 +85,7 @@ __device__ void dm_abort(const DmWatch& w, const DmShared* sm, uint32_t reason, 
     d[9] = sm != nullptr ? (uint32_t) sm->ng : 0u; d[10] = sm != nullptr ? (uint32_t) sm->ne : 0u;
     d[11] = sm != nullptr && g >= 0 && g < sm->ng ? (uint32_t) (sm->start[g + 1] - sm->start[g]) : 0u;
     d[12] = h0; d[13] = h1;
-    __threadfence_system();
-    d[0] = reason;
-    __threadfence_system();
+    doorbell_store_release(w.diag_m, reason);
 }
 
 // Thread 0's spin until *word >= want (acquire): false when the window was aborted or released meanwhile (the
@@ -97,8 +99,8 @@ __device__ __forceinline__ bool dm_wait_ge(const DmWatch& w, const DmShared* sm,
     while ((v = *(const volatile unsigned int*) word) < want) {
         __nanosleep(20);
         if ((++spins & 255u) != 0u) continue;
-        if (*(volatile unsigned int*) w.abort != 0u) return false;
-        if (blockIdx.x == 0 && *w.seq_m == 0xffffffffu) { dm_abort(w, sm, 3u, phase, g, v, want); return false; }
+        if (dm_ld(w.abort) != 0u) return false;
+        if (blockIdx.x == 0 && doorbell_load_relaxed(const_cast<const uint32_t*>(w.seq_m)) == 0xffffffffu) { dm_abort(w, sm, 3u, phase, g, v, want); return false; }
         if (!limit) continue;
         const unsigned long long t = dm_now();
         if (t0 == 0) t0 = t;
@@ -227,7 +229,7 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
 }
 
 #define DM_GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(40) X(46) X(12) X(13) X(14) X(8)
-#define DM_D_FMTS(X) X(20) X(42) X(40) X(46) X(7) X(6) X(8) X(14) X(13) X(16) X(17) X(18) X(21) X(22)
+#define DM_D_FMTS(X) X(20) X(42) X(40) X(46) X(7) X(6) X(8) X(14) X(13) X(16) X(17) X(18) X(21) X(22) X(12)
 // i-quant down rows (IQ2_XXS 16, IQ2_XS 17, IQ3_XXS 18, IQ3_S 21, IQ2_S 22) take dm_down_item's generic
 // row_dot_multi path (each has a Split); the pairs are the per-layer mixes of non-uniform GGUFs (ISTA-DASLab's
 // GSQ-RCO Qwen4-35B-A3B). X(29, 21) is the IQ1_M/IQ3_S pair of the IQ3_S pack's blk.1 (RTX40 fork #23).
@@ -240,7 +242,7 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
     X(16, 6) X(17, 6) X(18, 6) X(21, 6) X(22, 6) X(23, 6) X(29, 6) X(42, 6) \
     X(22, 7) X(18, 7) X(21, 7) \
     X(40, 40) X(46, 46) X(12, 7) X(12, 8) X(13, 8) X(14, 8) X(8, 8) X(21, 8) X(23, 8) \
-    X(12, 14) X(13, 14) X(14, 14) X(12, 13) X(23, 13)   // IQ3_S / IQ4_XS gate/up, Q8_0 down; Q4_K / Q5_K / Q6_K gate/up, Q6_K down; Q4_K, IQ4_XS gate/up, Q5_K down
+    X(12, 14) X(13, 14) X(14, 14) X(12, 13) X(23, 13) X(23, 12) X(12, 12) X(14, 12) X(13, 12)   // IQ3_S / IQ4_XS gate/up, Q8_0 down; Q4_K / Q5_K / Q6_K gate/up, Q6_K down; Q4_K, IQ4_XS gate/up, Q5_K down; IQ4_XS / Q4_K / Q5_K / Q6_K gate/up, Q4_K down
 // the mixed gate/up layers (GU_MIX) as (gate, up, down)
 #define DM_MIX(X) X(22, 16, 42)
 

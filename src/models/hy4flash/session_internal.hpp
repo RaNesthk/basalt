@@ -150,7 +150,8 @@ public:
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
     void images_done() override;
-    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override;
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
+                                     const model::PrefillCallbacks&) override;
     // session.cpp
     model::Result prepare() override;
     bool drafter_init(std::string& e);
@@ -165,6 +166,7 @@ public:
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     uint64_t kv_room_wanted(int64_t) override;
     void kv_room_take() override;
     // device bytes a sparse layer's pooled keys take a position (a key of idx_dim fp16 values per idx_pool positions)
@@ -198,6 +200,9 @@ public:
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t*) override;
     size_t cells_bytes(int64_t positions) const override;
+    bool copies_cells() const override { return true; }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
 
     int64_t disk_row_cells() const override { return g_.idx_pool; }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
@@ -253,6 +258,7 @@ private:
         int head;
     };
     std::vector<Seg> bsegs_;
+    std::vector<std::pair<Session*, int64_t>> batch_cells_;
     bool pipe_counted_ = false;
     bool wide_bufs_ = false;          // a batch window of more rows than a session's own runs on the cards' wide buffers
     float* bt_logits_ = nullptr;   // the logits the last head wrote (the head card's): a batch's sessions take their rows
@@ -423,6 +429,7 @@ private:
     bool ffn(int l, int R, std::string& err, bool fuse_tail = false);
     // What a card's expert tier leaves free beside its slots.
     static core::ExpertTier::Reserve tier_reserve() { return expert_tier_reserve(); }
+    bool ensure_tier_staging(std::string& err);
     bool ensure_tier(std::string& err);
     bool moe(int l, int R, std::string& err, bool fuse_tail = false);
     void moe_head(int l, int R, bool prompt);
@@ -717,6 +724,7 @@ private:
     bool active_state_ = false;            // the slot's drafter is made (its pooled memory backs with its first position)
     std::array<core::PooledKv, 2> pk_;     // each card's caches and slot state, backed from the card's KV pool
     int64_t backed_ = 0;   // positions every card's memory is backed for
+    int64_t cells_valid_ = 0;
     std::vector<int32_t> hist_, picks_;
     core::HeadDraws draws_;                // the request's bias and the requests on the head rows, on the head card
     int* d_hist_ = nullptr;
