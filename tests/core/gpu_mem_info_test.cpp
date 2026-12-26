@@ -139,6 +139,24 @@ int main() {
     // nvml_free above total: clamped to total before subtracting reserve
     check(paged_free_after_reserve((size_t) gib(20), (size_t) gib(20), card_total, res_700) == card_total - res_700,
           "WDDM nvml_free above total is clamped to total");
+    // NVML-only override: recovers physical headroom past WDDM's runtime budget while keeping co-tenant & clamping guards
+    const size_t res_256 = (size_t) 256 << 20;
+    check(paged_free_after_reserve(rt_free, nvml_free, card_total, res_256, kPagedRuntimeFloor, true) ==
+              nvml_free - res_256,
+          "WDDM NVML-only override uses physical NVML free minus reserve");
+    check(paged_free_after_reserve(rt_free, busy_nvml, card_total, res_256, kPagedRuntimeFloor, true) ==
+              busy_nvml - res_256,
+          "WDDM NVML-only override still honors co-tenant VRAM drop");
+    check(paged_free_after_reserve(rt_free, (size_t) gib(0.1), card_total, res_256, kPagedRuntimeFloor, true) == 0,
+          "WDDM NVML-only override clamps reserve above nvml_free to 0");
+    check(paged_free_after_reserve((size_t) gib(20), (size_t) gib(20), card_total, res_256, kPagedRuntimeFloor, true) ==
+              card_total - res_256,
+          "WDDM NVML-only override clamps nvml_free above total");
+    {
+        const ScopedPagedVramNvmlOnly guard(true);
+        check(paged_vram_nvml_only(), "ScopedPagedVramNvmlOnly enables flag");
+    }
+    check(!paged_vram_nvml_only(), "ScopedPagedVramNvmlOnly restores previous value");
 
     std::printf("gpu_mem_info_test: %d checks passed\n", checks);
     return 0;

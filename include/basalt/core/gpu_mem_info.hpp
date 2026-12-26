@@ -11,11 +11,33 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 
 namespace basalt::core {
+
+namespace detail {
+inline std::atomic<bool>& paged_vram_nvml_only_flag() {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
+}  // namespace detail
+
+/// When enabled on a paged discrete GPU, measure against physical NVML free memory rather than capping at the
+/// driver's per-process cudaMemGetInfo runtime budget.
+inline bool paged_vram_nvml_only() { return detail::paged_vram_nvml_only_flag().load(std::memory_order_relaxed); }
+inline void set_paged_vram_nvml_only(bool enabled) {
+    detail::paged_vram_nvml_only_flag().store(enabled, std::memory_order_relaxed);
+}
+struct ScopedPagedVramNvmlOnly {
+    bool prev;
+    explicit ScopedPagedVramNvmlOnly(bool enabled) : prev(paged_vram_nvml_only()) { set_paged_vram_nvml_only(enabled); }
+    ~ScopedPagedVramNvmlOnly() { set_paged_vram_nvml_only(prev); }
+    ScopedPagedVramNvmlOnly(const ScopedPagedVramNvmlOnly&) = delete;
+    ScopedPagedVramNvmlOnly& operator=(const ScopedPagedVramNvmlOnly&) = delete;
+};
 
 /// Whether the current device is an integrated GPU (cudaDevAttrIntegrated); false when the runtime cannot say.
 inline bool current_device_integrated() {
@@ -125,9 +147,13 @@ inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
         if (basalt::platform::gpu_memory_pages()) {
             size_t nvml_free = 0, nvml_total = 0;
             if (nvml_device_memory(nvml_free, nvml_total)) {
-                // WDDM's per-process budget is the runtime reading; NVML reports the card's free memory and can be
-                // larger than what this process may still allocate.  Never plan above either figure.
-                *free_bytes = std::min({*free_bytes, nvml_free, *total_bytes});
+                if (paged_vram_nvml_only()) {
+                    *free_bytes = std::min(nvml_free, *total_bytes);
+                } else {
+                    // WDDM's per-process budget is the runtime reading; NVML reports the card's free memory and can be
+                    // larger than what this process may still allocate.  Never plan above either figure.
+                    *free_bytes = std::min({*free_bytes, nvml_free, *total_bytes});
+                }
             }
         }
         return e;
@@ -155,9 +181,10 @@ inline constexpr size_t kPagedRuntimeFloor = size_t(256) << 20;
 /// `runtime_free - min(reserve, runtime_floor)` avoids subtracting both full reserves while keeping WDDM's
 /// per-process budget above the stall floor.
 inline size_t paged_free_after_reserve(size_t runtime_free, size_t nvml_free, size_t total, size_t reserve,
-                                       size_t runtime_floor = kPagedRuntimeFloor) {
+                                       size_t runtime_floor = kPagedRuntimeFloor, bool nvml_only = false) {
     const size_t card_free = std::min(nvml_free, total);
     const size_t after_reserve = card_free > reserve ? card_free - reserve : 0;
+    if (nvml_only) return std::min(after_reserve, total);
     const size_t rt_reserve = std::min(reserve, runtime_floor);
     const size_t after_rt = runtime_free > rt_reserve ? runtime_free - rt_reserve : 0;
     return std::min({after_rt, after_reserve, total});
@@ -172,7 +199,8 @@ inline cudaError_t gpu_mem_info_after_reserve(size_t reserve, size_t* avail_byte
         if (nvml_device_memory(nvml_free, nvml_total)) {
             const cudaError_t e = cudaMemGetInfo(&rt_free, &total);
             if (e != cudaSuccess) return e;
-            *avail_bytes = paged_free_after_reserve(rt_free, nvml_free, total, reserve);
+            *avail_bytes = paged_free_after_reserve(rt_free, nvml_free, total, reserve, kPagedRuntimeFloor,
+                                                    paged_vram_nvml_only());
             if (total_bytes) *total_bytes = total;
             return e;
         }

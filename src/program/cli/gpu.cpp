@@ -1,6 +1,7 @@
 #include "gpu.hpp"
 
 #include "basalt/core/card_link.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/multi_gpu.hpp"
@@ -79,6 +80,10 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
                            std::to_string(o.peer_reserves_mib.size());
         }
     }
+    const bool wddm_nvml_only = basalt::platform::gpu_memory_pages() &&
+                                choice.mode == bp::GpuMode::One && choice.cards.size() == 1 &&
+                                o.vram_reserve_given;
+    basalt::core::set_paged_vram_nvml_only(wddm_nvml_only);
     if (o.gpu_plan) {
         // the dry run of the start on the chosen cards: a context on each and its free memory, nothing allocated past them
         std::string memory;
@@ -107,12 +112,14 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     basalt::log::info("basalt", "%s", basalt::model::gpu_start_line(gc).c_str());
     // An integrated GPU takes its memory from the system's: what the driver reports for it, beside the RAM the host has
     // and the reserve the planner keeps clear of that report.
+    bool any_integrated = false;
     for (size_t d = 0; d < gc.cards.size(); ++d) {
         int integrated = 0;
         if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, (int) d) != cudaSuccess || integrated == 0) {
             (void) cudaGetLastError();
             continue;
         }
+        any_integrated = true;
         int prev = 0;
         (void) cudaGetDevice(&prev);
         size_t free_b = 0, total_b = 0;
@@ -131,6 +138,9 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
                           (unsigned long long) (basalt::platform::total_physical_memory() >> 20),
                           o.vram_reserve_given ? std::to_string(o.vram_reserve_mib).c_str() : "unset (the model's default)");
     }
+    if (wddm_nvml_only && !any_integrated)
+        basalt::log::info("basalt",
+                          "VRAM budget: physical NVML free memory (--vram-reserve-mib on one card; unset for WDDM runtime budget)");
     // a split hands a window's activations from one card to the next and a peer reads its experts device to device: both
     // want peer access, which every pair whose link returns the right data opts into once per process
     if (gc.cards.size() > 1) {
