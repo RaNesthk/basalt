@@ -531,7 +531,7 @@ void Runtime::note_free_vram() {
         return;
     }
     const int64_t free_mib = (int64_t) (free_b >> 20);
-    const int floor = vram_floor_mib();
+    const int floor = vram_warn_floor_mib();
     if (free_mib >= floor) {
         basalt::log::info("basalt serve", "%lld MiB of VRAM free with everything loaded", (long long) free_mib);
     } else {

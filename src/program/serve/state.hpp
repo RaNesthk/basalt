@@ -89,7 +89,10 @@ struct SlotWin;
 // a streaming state's residency map).
 inline constexpr int kVramStallMib = 256;
 inline constexpr int kVramFloorMib = 128;
-inline int vram_floor_mib() { return basalt::platform::gpu_memory_pages() ? kVramStallMib : kVramFloorMib; }
+inline int vram_warn_floor_mib() { return basalt::platform::gpu_memory_pages() ? kVramStallMib : kVramFloorMib; }
+inline int vram_floor_mib() {
+    return basalt::core::paged_vram_nvml_only() ? 0 : vram_warn_floor_mib();
+}
 
 // At namespace scope, not nested in Runtime::BSlot: a nested type's default member initialisers are not
 // usable until the outermost class is complete, and is_constructible_v<DecodeTiming> — the constraint

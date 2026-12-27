@@ -152,6 +152,10 @@ int main() {
     check(paged_free_after_reserve((size_t) gib(20), (size_t) gib(20), card_total, res_256, kPagedRuntimeFloor, true) ==
               card_total - res_256,
           "WDDM NVML-only override clamps nvml_free above total");
+    check(paged_free_after_reserve(rt_free, nvml_free, card_total, 0, kPagedRuntimeFloor, true) == nvml_free,
+          "WDDM NVML-only override with 0 reserve returns full physical NVML free");
+    check(paged_free_after_reserve(rt_free, 0, card_total, 0, kPagedRuntimeFloor, true) == 0,
+          "WDDM NVML-only override with 0 reserve and 0 nvml_free returns 0");
     {
         const ScopedPagedVramNvmlOnly guard(true);
         check(paged_vram_nvml_only(), "ScopedPagedVramNvmlOnly enables flag");
