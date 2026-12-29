@@ -35,6 +35,10 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     bool known = false;
     const std::vector<bp::GpuCard> visible = bp::visible_gpus(known);
     bp::GpuChoice choice = bp::choose_gpus(spec, mode, o.gpu_share, visible, known);
+#if defined(BASALT_SINGLE_GPU)
+    if (choice.error.empty() && (choice.mode != bp::GpuMode::One || choice.cards.size() > 1))
+        choice.error = "multi-GPU modes are disabled in this single-GPU build (rebuild with -DBASALT_SINGLE_GPU=OFF)";
+#endif
     if (choice.error.empty() && adapter != nullptr) choice.error = bp::check_gpu_modes(choice, o.model_name, adapter->gpu_modes(), visible);
     // the cards the load receives: with several (and for the dry run), each one's free memory before anything is loaded;
     // the shares as given

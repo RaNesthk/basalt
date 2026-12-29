@@ -296,6 +296,7 @@ bool dec_moe_layer_ok(const cpu::NativeFmt& f, bool has_peer) {
     return f.gu_act == cpu::kNativeActF32 && f.up_type == f.gu_type && f.n_embd % kDmThreads == 0;
 }
 
+#if !defined(BASALT_SINGLE_GPU)
 static const void* dm_peer_fn(bool q2, bool mix = false, bool tile = false, bool exl = false) {
     if (exl) return mix ? dm_peer_fn_x_m1() : dm_peer_fn_x_m0();
     if (tile) return mix ? dm_peer_fn_t_m1() : dm_peer_fn_t_m0();
@@ -314,9 +315,13 @@ bool dec_moe_peer_tile_ok() {
     cudaGetLastError();
     return ok;
 }
+#else
+bool dec_moe_peer_tile_ok() { return false; }
+#endif
 
 size_t dec_moe_xh_bytes(int n_embd) { return (size_t) kVerifyDmMaxRows * n_embd * 2; }
 
+#if !defined(BASALT_SINGLE_GPU)
 int dec_moe_peer_blocks(bool q2, bool tile, bool mix, bool exl) {
     int dev = 0, sms = 0, coop = 0, per = 0;
     const void* fn = dm_peer_fn(q2, mix, tile, exl);   // the mixer split's kernel takes fewer blocks a multiprocessor
@@ -355,6 +360,14 @@ bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2,
     }
     return true;
 }
+#else
+int dec_moe_peer_blocks(bool, bool, bool, bool) { return 0; }
+
+bool dec_moe_peer_launch(const DmPeerArgs&, int, void*, bool, bool, bool) {
+    basalt::log::error("basalt", "dec_moe_peer_launch: peer kernels are disabled in this single-GPU build");
+    return false;
+}
+#endif
 
 __global__ void dm_table_put_kernel(const __grid_constant__ DmTablePut a) {
     for (int i = (int) threadIdx.x; i < a.n; i += (int) blockDim.x) a.tab[a.idx[i]] = a.val[i];
