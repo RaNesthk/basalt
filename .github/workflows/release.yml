@@ -61,21 +61,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
-            platform: linux-x64
-            cuda_arch: 120
-          - os: ubuntu-24.04-arm   # the DGX Spark's build: Arm64 with the integrated GB10 (12.1)
-            platform: linux-arm64
-            cuda_arch: 121
           - os: windows-2022
             platform: windows-x64
-            cuda_arch: 120
-          # Windows on Arm, the RTX Spark's integrated Blackwell (12.1, NEON). CUDA's windows-arm64 packages begin
-          # at 13.4.1, so this row builds against its own toolkit.
-          - os: windows-11-arm
-            platform: windows-arm64
-            cuda_arch: 121
-            cuda_version: "13.5.0"
+            cuda_arch: 120-real
     runs-on: ${{ matrix.os }}
     timeout-minutes: 360
     defaults:
@@ -92,6 +80,7 @@ jobs:
         with:
           cuda-version: ${{ matrix.cuda_version || env.CUDA_VERSION }}
           cache-key: ${{ matrix.os }}
+          save: false
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
@@ -105,6 +94,8 @@ jobs:
           -DCMAKE_BUILD_TYPE=Release
           -DBUILD_TESTING=OFF
           -DBASALT_MODELS=all
+          -DBASALT_SINGLE_GPU=ON
+          -DBASALT_NVTX=OFF
           -DBASALT_PYTHON_ENV=OFF
           -DBASALT_CUDA_RUNPATH=OFF
           -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.cuda_arch }}
@@ -125,8 +116,32 @@ jobs:
             exit 1
           fi
 
+      - name: Verify SASS-only single-GPU configure
+        run: |
+          if grep -Eq 'code=\[[^]]*compute_' build/build.ninja; then
+            echo "unexpected PTX flag in build.ninja" >&2
+            grep -Eo -- '--generate-code=[^ ]+' build/build.ninja | sort -u >&2
+            exit 1
+          fi
+          grep -q -- '-DBASALT_SINGLE_GPU=1' build/build.ninja || { echo "missing -DBASALT_SINGLE_GPU=1 in build.ninja" >&2; exit 1; }
+          if grep -q -- '-DBASALT_NVTX=1' build/build.ninja; then
+            echo "unexpected -DBASALT_NVTX=1 in build.ninja" >&2
+            exit 1
+          fi
+          omitted='tp_allreduce\.cu|tp_allreduce_fp8\.cu|tp_rows\.cu|tp_packed\.cu|tp_head\.cu|tp_qwen4\.cu|dec_moe_peer\.cu|dec_moe_peer_mix\.cu|dec_moe_peer_exl3\.cu|dec_moe_peer_tile\.cu'
+          if grep -Eq "$omitted" build/build.ninja; then
+            echo "unexpected multi-GPU CUDA source in build.ninja" >&2
+            grep -E "$omitted" build/build.ninja | head -n 20 >&2
+            exit 1
+          fi
+          echo "Unique --generate-code flags in build.ninja:"
+          grep -Eo -- '--generate-code=[^ ]+' build/build.ninja | sort -u
+
       - name: Build
         run: cmake --build build -j "$(nproc)"
+
+      - name: Report binary sizes
+        run: ls -lh bin/*.exe
 
       - name: Package
         run: python tools/package_release.py --tag "$TAG" --platform "${{ matrix.platform }}" --out dist

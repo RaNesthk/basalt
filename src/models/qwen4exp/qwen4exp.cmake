@@ -58,8 +58,12 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/hc8_gr.cu
   src/models/qwen4exp/kernels/dmtp_ops.cu
   src/models/qwen4exp/kernels/dflash2_tap.cu
-  src/models/qwen4exp/kernels/tp_qwen4.cu
 )
+if(BASALT_SINGLE_GPU)
+  target_sources(model_qwen4exp_kernels PRIVATE src/models/qwen4exp/kernels/tp_qwen4_stub.cpp)
+else()
+  target_sources(model_qwen4exp_kernels PRIVATE src/models/qwen4exp/kernels/tp_qwen4.cu)
+endif()
 if(BASALT_BUILD_BENCH)   # the benches' phase-time instances of mid_chain and hc_fused (include/basalt/kernels/stamps.hpp)
   target_compile_definitions(model_qwen4exp_kernels PUBLIC BASALT_KERNEL_STAMPS)
 endif()
@@ -79,7 +83,10 @@ set_target_properties(model_qwen4exp_hc_fp8_mix PROPERTIES CUDA_ARCHITECTURES ${
 target_include_directories(model_qwen4exp_hc_fp8_mix PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model_qwen4exp_hc_fp8_mix PUBLIC fp8_tma $<LINK_ONLY:kernels>)   # native_quantize_q8_1 (not its compile flags)
 target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu model_qwen4exp_hc_fp8_mix prefill_i8
-                      model_qwen4exp_prompt_attn model_qwen4exp_peer model_qwen4exp_peer_tiles)
+                      model_qwen4exp_prompt_attn)
+if(NOT BASALT_SINGLE_GPU)
+  target_link_libraries(model_qwen4exp_kernels PUBLIC model_qwen4exp_peer model_qwen4exp_peer_tiles)
+endif()
 
 # The composed layer: layer and session, the verify windows, the MTP drafter, the conversation state.
 add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp src/models/qwen4exp/decode/layer_ops.cpp src/models/qwen4exp/decode/layer_run.cpp src/models/qwen4exp/decode/expert_dispatch.cpp

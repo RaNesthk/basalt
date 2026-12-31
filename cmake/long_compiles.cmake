@@ -3,7 +3,7 @@
 # in the order they are declared here and in the other modules.
 # Included from the top-level CMakeLists.txt at its place in the order.
 
-if(BASALT_MODEL_QWEN4EXP)
+if(BASALT_MODEL_QWEN4EXP AND NOT BASALT_SINGLE_GPU)
 # the peer window kernel: one kernel a file, with the experts of every format in it
 add_library(model_qwen4exp_peer STATIC
   src/models/qwen4exp/kernels/dec_moe_peer_mix.cu

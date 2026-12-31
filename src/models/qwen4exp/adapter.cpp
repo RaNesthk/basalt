@@ -104,7 +104,11 @@ public:
 
     // peer: the main card, kDmMaxX peers with their own rings and one more; split: one stage per card (SplitDrive);
     // tensor: two cards, each with half of every layer (experts split along their ff rows)
+#if defined(BASALT_SINGLE_GPU)
+    program::GpuModes gpu_modes() const override { return {0, 0, 0, false}; }
+#else
     program::GpuModes gpu_modes() const override { return {kernels::kDmMaxX + 2, engine_local::SplitDrive::kMax, 2, true}; }
+#endif
 
     // pinned tiers; without --resident-experts a pack larger than free RAM is refused
     const char* quality_flags() const override { return "--spec 5 --adapt-swaps 0 --peer-adapt-swaps 0 --resident-experts"; }

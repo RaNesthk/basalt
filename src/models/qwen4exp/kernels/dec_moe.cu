@@ -2,6 +2,8 @@
 // The peer window kernel's variants have TUs of their own, which compile beside this one (dec_moe_peer*.cu, reached
 // through dec_moe_peer.hpp).
 #include "dec_moe_prelude.cuh"
+#if !defined(BASALT_SINGLE_GPU)
 #include "dec_moe_peer.hpp"
+#endif
 #include "dec_moe_kernels.cuh"   // route, stage and wait
 #include "dec_moe_host.cuh"   // the launchers

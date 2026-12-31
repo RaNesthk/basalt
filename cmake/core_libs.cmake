@@ -165,14 +165,19 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/exl3_pair_w4.cu
                         src/kernels/cuda/exl3_pair_w5.cu
                         src/kernels/cuda/exl3_pair_w8.cu
-                        src/kernels/cuda/tp_allreduce.cu
-                        src/kernels/cuda/tp_allreduce_fp8.cu
-                        src/kernels/cuda/tp_rows.cu
-                        src/kernels/cuda/tp_packed.cu
-                        src/kernels/cuda/tp_head.cu
                         src/kernels/cuda/adapter.cu
                         src/kernels/cuda/adapter_experts.cu
                         src/ngram/ple_reader.cpp)
+if(BASALT_SINGLE_GPU)
+  target_sources(kernels PRIVATE src/kernels/cuda/tp_single_gpu_stub.cpp)
+else()
+  target_sources(kernels PRIVATE
+    src/kernels/cuda/tp_allreduce.cu
+    src/kernels/cuda/tp_allreduce_fp8.cu
+    src/kernels/cuda/tp_rows.cu
+    src/kernels/cuda/tp_packed.cu
+    src/kernels/cuda/tp_head.cu)
+endif()
 # Tensor-core tiles and GQA's packed E2M1 KV conversion require architecture-specific instructions.
 add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu
   src/kernels/cuda/head_topk_screen.cu src/kernels/cuda/q8_mma.cu src/kernels/cuda/gqa_attn.cu)
