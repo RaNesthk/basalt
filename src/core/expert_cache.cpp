@@ -243,6 +243,7 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
     for (size_t i = 0; i < segs_.size(); ++i) {
         segs_[i] = vmm::map(base_ + layout_.off[i], (uint64_t) layout_.size[i]);
         if (segs_[i] == 0) {
+            last_open_failure_ = {(uint64_t) layout_.off[i], (uint64_t) layout_.size[i], g};
             char buf[200];
             std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc failed: segment %zu of %zu (%.2f GiB) of the "
                           "segmented cache could not be allocated", i + 1, segs_.size(),
@@ -377,6 +378,7 @@ int64_t ExpertCache::elastic_bytes() const {
 bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes,
                        std::string& err, void* zero_stream) {
     close();
+    last_open_failure_ = {};
     if (n_slots <= 0) {
         err = "ExpertCache: n_slots must be positive";
         return false;

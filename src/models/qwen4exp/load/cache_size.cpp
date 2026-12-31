@@ -616,10 +616,19 @@ int cache_size(Context& context) {
                 // file the cache's one big cudaMalloc fails while the VRAM is free.  An auto cache then tries three
                 // quarters of the size, a few times, instead of stopping the engine.
                 char commit[96] = "";
-                if (auto_cache && failed < 8 && shrink_to(cache_bytes() / 4 * 3)) {
+                const int64_t cur_b = cache_bytes();
+                const auto fail = xcache.last_open_failure();
+                const int prev_slots = o.expert_cache;
+                const int64_t next_b = basalt::core::ExpertCache::next_open_retry_bytes(
+                    cur_b, fail, sized_slots.empty() ? 0 : basalt::core::ExpertCache::kReadPast);
+                bool shrunk = auto_cache && failed < 8 && shrink_to(next_b);
+                if (shrunk && o.expert_cache >= prev_slots) shrunk = shrink_to(cur_b - 1);
+                if (shrunk) {
                     ++failed;
                     basalt::log::warn("basalt generate", "%s%s; trying a smaller expert cache: %d slots", err.c_str(),
                                  commit, o.expert_cache);
+                    if (fail.failed_seg > 0 && basalt::platform::gpu_memory_pages())
+                        std::this_thread::sleep_for(std::chrono::milliseconds(150));
                     continue;
                 }
                 return fatal_start_error(err);
@@ -658,9 +667,10 @@ int cache_size(Context& context) {
             if (!shrink_to(keep_bytes)) break;
         }
         if (failed > 0 && o.expert_cache > 0)
-            basalt::log::warn("basalt generate", "expert cache: %d slots (%.2f GiB) after %d smaller tries - a bigger "
-                                 "page file lets it use more of the free VRAM",
-                         o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed);
+            basalt::log::warn("basalt generate", "expert cache: %d slots (%.2f GiB) after %d smaller tries - %s",
+                         o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed,
+                         xcache.segmented() ? "the driver refused the remaining VMM segments"
+                                            : "a bigger page file lets it use more of the free VRAM");
     }
     // the slots wholly or partly under the KV's part of the elastic tail: the ones a full context takes back (the rest
     // of the tail pays for the reserve and headroom only when VRAM is short, so its experts are planned as held)

@@ -349,10 +349,19 @@ int cache_fill(Context& context) {
         int zero_reads = 0;
         for (int attempt = 0;; ++attempt) {
             if (!st.cache.open_sized(sized, g.n_layers, g.n_expert, err)) {
-                if (failed < 8 && shrink_stage(stage_cache_bytes() / 4 * 3)) {
+                const int64_t cur_b = stage_cache_bytes();
+                const auto fail = st.cache.last_open_failure();
+                const size_t prev_slots = sized.size();
+                const int64_t next_b = basalt::core::ExpertCache::next_open_retry_bytes(
+                    cur_b, fail, basalt::core::ExpertCache::kReadPast);
+                bool shrunk = failed < 8 && shrink_stage(next_b);
+                if (shrunk && sized.size() >= prev_slots) shrunk = shrink_stage(cur_b - 1);
+                if (shrunk) {
                     ++failed;
                     basalt::log::warn("basalt generate", "layer split, CUDA%d expert cache: %s; trying %zu slots",
                                       st.dev, err.c_str(), sized.size());
+                    if (fail.failed_seg > 0 && basalt::platform::gpu_memory_pages())
+                        std::this_thread::sleep_for(std::chrono::milliseconds(150));
                     continue;
                 }
                 basalt::log::error("basalt generate", "layer split, CUDA%d expert cache: %s", st.dev, err.c_str());

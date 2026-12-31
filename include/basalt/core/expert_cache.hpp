@@ -176,6 +176,39 @@ public:
         int64_t start_below(int64_t pos, int64_t mapped) const;
     };
     static Segments segments(uint64_t want, int64_t seg_bytes, int64_t tail_bytes, uint64_t gran);
+    /// Progress of the most recent failed segmented open (all zeros when non-segmented or after a successful open).
+    struct OpenFailure {
+        uint64_t mapped = 0;      ///< bytes mapped before a segment failed
+        uint64_t failed_seg = 0;  ///< byte size of the failing segment (0: not segmented)
+        uint64_t gran = 0;        ///< allocation granularity used by open_segmented
+    };
+    OpenFailure last_open_failure() const { return last_open_failure_; }
+    /// Next cache byte budget to try after `open`/`open_sized` fails. Uses the mapped prefix when a segmented open
+    /// ran out of memory instead of blindly dropping 25% (`3/4`), accounting for `read_past` and granularity rounding.
+    static int64_t next_open_retry_bytes(int64_t cur_bytes, const OpenFailure& fail, uint64_t read_past = 0) {
+        if (cur_bytes <= 0) return 0;
+        const int64_t fallback = cur_bytes / 4 * 3;
+        if (fail.failed_seg == 0) return fallback;
+        const uint64_t g = fail.gran > 0 ? fail.gran : (2ull << 20);
+        constexpr uint64_t kBisectMinSeg = 64ull << 20;
+        const uint64_t slack = std::max<uint64_t>(g, 16ull << 20);
+        uint64_t target_mapped = 0;
+        if (fail.failed_seg > kBisectMinSeg) {
+            uint64_t half = (fail.failed_seg / 2) / g * g;
+            if (half == 0) half = g;
+            target_mapped = fail.mapped + half;
+        } else if (fail.mapped > slack) {
+            target_mapped = (fail.mapped - slack) / g * g;
+        } else if (fail.mapped > g) {
+            target_mapped = (fail.mapped - g) / g * g;
+        } else {
+            return fallback;
+        }
+        if (target_mapped <= read_past) return fallback;
+        const int64_t keep = (int64_t) (target_mapped - read_past);
+        if (keep < cur_bytes) return keep;
+        return cur_bytes > (int64_t) slack ? cur_bytes - (int64_t) slack : fallback;
+    }
     bool segmented() const { return !segs_.empty(); }
     int64_t segment_bytes() const { return seg_; }
     /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
@@ -310,6 +343,7 @@ private:
     std::vector<int32_t> layer_next_;   ///< [n_layers] -> that layer's next free slot
     std::vector<uint64_t> off_;   // slot offsets (slots + 1 entries) when sized
     int64_t admitted_ = 0;
+    OpenFailure last_open_failure_{};
 };
 
 }  // namespace basalt::core

@@ -1,5 +1,6 @@
 // tests/models/qwen4exp/load/split_budget_test.cpp - layer-split post-cache VRAM accounting, slot clamping,
 // minimum borrowable expert cache, explicit sub-256 prompt loans, and prompt OOM advice (host only).
+#include "basalt/core/expert_cache.hpp"
 #include "models/qwen4exp/load/profile_cache.hpp"
 #include "models/qwen4exp/load/split_budget.hpp"
 
@@ -399,6 +400,55 @@ int main() {
                   split_expert_format_refusal(0, 45, 45, "NVFP4", "NVFP4").empty() &&
                   split_expert_format_refusal(0, 14, 14, "Q6_K", "Q6_K").empty(),
               "split_expert_format_refusal accepts supported split formats (Q4_0, NVFP4, Q6_K)");
+    }
+
+    // ExpertCache::next_open_retry_bytes: keep mapped VMM prefix instead of blindly dropping 25%.
+    {
+        using basalt::core::ExpertCache;
+        constexpr uint64_t kGran = 2ull * MiB;
+        constexpr uint64_t kPast = ExpertCache::kReadPast;
+
+        // 1. Non-segmented failure uses exact 3/4 fallback.
+        check(ExpertCache::next_open_retry_bytes((int64_t) (4000 * MiB), {}, kPast) ==
+                  (int64_t) (4000 * MiB) / 4 * 3,
+              "next_open_retry_bytes keeps 3/4 fallback for non-segmented failures");
+
+        // 2. Tail-segment failure near the end keeps >4.1 GiB (16 MiB slack + kReadPast) and rounds cleanly to gran.
+        const int64_t cur_tail = (int64_t) (4245 * MiB);
+        const int64_t next_tail = ExpertCache::next_open_retry_bytes(cur_tail, {4242 * MiB, kGran, kGran}, kPast);
+        const uint64_t rounded_tail = (((uint64_t) next_tail + kPast + kGran - 1) / kGran) * kGran;
+        check(next_tail == (int64_t) (4226 * MiB - kPast) && rounded_tail == 4226 * MiB && next_tail < cur_tail,
+              "next_open_retry_bytes keeps mapped tail minus 16 MiB slack and kReadPast");
+
+        // 3. Large head-segment failure bisects the failing segment.
+        const int64_t cur_head = (int64_t) (4 * GiB);
+        const int64_t next_head =
+            ExpertCache::next_open_retry_bytes(cur_head, {3 * GiB, 700 * MiB, kGran}, kPast);
+        check(next_head == (int64_t) (3 * GiB + 350 * MiB - kPast) && next_head < cur_head,
+              "next_open_retry_bytes bisects large failing head segment");
+
+        // 4. First head-segment failure bisects from 0.
+        const int64_t next_first = ExpertCache::next_open_retry_bytes(cur_head, {0, 1 * GiB, kGran}, kPast);
+        check(next_first == (int64_t) (512 * MiB - kPast) && next_first < cur_head,
+              "next_open_retry_bytes bisects first failing head segment from 0");
+
+        // 5. Small mapped prefix drops one granule instead of 16 MiB slack.
+        const int64_t next_small =
+            ExpertCache::next_open_retry_bytes((int64_t) (20 * MiB), {12 * MiB, kGran, kGran}, kPast);
+        check(next_small == (int64_t) (10 * MiB - kPast),
+              "next_open_retry_bytes drops one granule when mapped prefix is below 16 MiB slack");
+
+        // 6. Tiny mapped prefix (<= gran) falls back to 3/4.
+        check(ExpertCache::next_open_retry_bytes((int64_t) (20 * MiB), {kGran, kGran, kGran}, kPast) ==
+                  (int64_t) (20 * MiB) / 4 * 3,
+              "next_open_retry_bytes falls back to 3/4 when mapped prefix is at most one granule");
+
+        // 7. Strict progress when target_mapped - read_past >= cur_bytes.
+        const int64_t cur_prog = (int64_t) (100 * MiB);
+        const int64_t next_prog =
+            ExpertCache::next_open_retry_bytes(cur_prog, {100 * MiB, 512 * MiB, kGran}, kPast);
+        check(next_prog == (int64_t) (100 * MiB - 16 * MiB) && next_prog < cur_prog,
+              "next_open_retry_bytes enforces strict shrink when bisect target exceeds cur_bytes");
     }
 
     std::printf("split_budget_test: %s\n", failures ? "FAIL" : "OK");
